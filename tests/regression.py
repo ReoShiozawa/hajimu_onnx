@@ -46,7 +46,8 @@ assert sample.read_bytes() == pair
 
 
 def execute(path, expected):
-    r = subprocess.run([runtime, path], cwd=root, text=True, capture_output=True, timeout=30)
+    r = subprocess.run([runtime.as_posix(), path.as_posix()], cwd=root, encoding="utf-8",
+                       errors="replace", capture_output=True, timeout=30)
     assert r.returncode == 0 and r.stdout.splitlines() == expected, (r.stdout, r.stderr, expected)
 
 
@@ -56,7 +57,8 @@ with tempfile.TemporaryDirectory(dir=root / ".deps") as tmp:
     program = folder / "test.jp"
 
     def run(source, expected):
-        program.write_text(f'取り込む "{root}/hajimu_onnx.hjp" として P\n' + source)
+        program.write_text(f'取り込む "{root.as_posix()}/hajimu_onnx.hjp" として P\n' + source,
+                           encoding="utf-8")
         execute(program, expected)
 
     start = 'var m = P["load_model"]("examples/pair.onnx")\n'
@@ -99,7 +101,7 @@ P["close"](m)
     dynamic = folder / "empty.onnx"
     dynamic.write_bytes(model(node("Identity", ["x"], "y"),
                               [port("x",1,("N","D"))], [port("y",1,("N","D"))]))
-    run(f'var m = P["load_model"]("{dynamic}")\n' + """
+    run(f'var m = P["load_model"]("{dynamic.as_posix()}")\n' + """
 P["入力検証"](m,[["x",[0,16777217],[]]])
 print(P["last_error"]())
 print(P["入力検証"](m,[["x",[0,2],[]]]))
@@ -125,7 +127,7 @@ P["close"](m)
     div = folder / "div.onnx"
     div.write_bytes(model(node("Div", ["x", "y"], "z"),
                           [port("x"), port("y")], [port("z")]))
-    run(f'var m = P["load_model"]("{div}")\n' + """
+    run(f'var m = P["load_model"]("{div.as_posix()}")\n' + """
 print(P["validate_inputs"](m,[["x",[1,2],[1,2]],["y",[1,2],[0,2]]]))
 P["run"](m,[["x",[1,2],[1,2]],["y",[1,2],[0,2]]])
 print(P["エラー情報"]()[3])
@@ -142,7 +144,7 @@ print(P["last_error"]()=="")
         file = folder / "恒等.onnx"
         file.write_bytes(model(node("Identity", ["x"], "y"),
                                [port("x", dtype, ())], [port("y", dtype, ())]))
-        source = f'var m = P["load_model"]("{file}")\n'
+        source = f'var m = P["load_model"]("{file.as_posix()}")\n'
         source += f'print(P["run"](m,[["x",[],[{value}]]])[0][3][0])\n'
         lines = [expected]
         if dtype == 9:

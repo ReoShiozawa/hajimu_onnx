@@ -2,7 +2,7 @@
 
 ## 公式パッケージの導入
 
-v0.1.0 は macOS arm64 向けです。はじむ v1.6.0 で検証しています。
+v0.1.1 の対象は macOS arm64、Linux x64（Ubuntu 24.04）、Windows x64（MSYS2 UCRT64）です。はじむ v1.6.0 を使用します。
 新しいプロジェクトでは最初に `nihongo pkg init` を実行します。
 
 ```sh
@@ -13,11 +13,17 @@ nihongo pkg add hajimu_onnx
 以下のビルド手順はソースから開発する場合のものです。
 
 はじむ v1.6.0 から ONNX Runtime の CPU 推論を直接呼ぶ C++17 プラグイン。
-対象は macOS arm64。実行に Python や ONNX の Python パッケージは不要です。
+実行に Python や ONNX の Python パッケージは不要です。
 
 ## ビルドと実行
 
-このディレクトリで実行します。Xcode Command Line Tools が必要です。
+このディレクトリで実行します。Python は試験専用です。
+
+- macOS arm64: Xcode Command Line Tools と Python 3。
+- Ubuntu 24.04 x64: `g++ make python3`。別途 ONNX のインストールは不要です。
+- Windows x64: MSYS2 UCRT64 の `make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-python`。
+  公式 DLL の実行には Microsoft Visual C++ v14 再頒布可能パッケージ (x64) が必要です。
+  UCRT64 ネイティブ Python で `make test HAJIMU=C:/path/to/hajimu.exe` を実行します。
 
 ```sh
 make
@@ -25,9 +31,15 @@ make
 make test HAJIMU=../../../jp/nihongo
 ```
 
-公式パッケージには .deps/ 内に公式 SDK 1.23.2 のヘッダー・ランタイム・ライセンスを同梱しています。SDKがない場合は make が配布元から取得し、SHA-256 を照合して展開します。
-移設時には hajimu_onnx.hjp の隣に .deps/onnxruntime-osx-arm64-1.23.2/lib/
-を同じ構成で置き、ライセンスと通知も同梱してください。
+公式 SDK 1.23.2 は .deps/ に同梱します（macOS のみ欠落時に make が SHA-256 照合付きで取得）。
+移設時には hajimu_onnx.hjp の隣に対象 OS の以下のディレクトリを置き、
+LICENSE と ThirdPartyNotices.txt も保持してください。
+
+- macOS: `.deps/onnxruntime-osx-arm64-1.23.2/`
+- Linux: `.deps/onnxruntime-linux-x64-1.23.2/`。lib 内の .so.1 シンボリックリンクを保持してください。
+- Windows: `.deps/onnxruntime-win-x64-1.23.2/`。lib 内の DLL を保持してください。
+  プラグイン自身の場所から読み込むため、PATH への追加は不要です。
+
 Python 3 は試験用のモデル・ケース生成とテスト起動、結果照合にだけ使います。
 
 ## 例
@@ -89,4 +101,5 @@ int8/16/32/64、uint8/16/32/64、bool（真偽値）、string（NUL 不可）に
 整数は型の範囲かつ絶対値 2^53-1 以下、浮動小数点は有限値のみ。
 入出力各テンソルは最大 16,777,216 要素。出力の検査は ORT 実行後で、メモリ使用量の制限ではありません。
 信頼できるモデルだけを使用し、外部重みがある場合はファイルから読み込んでください。
+Windows の非 ASCII パスでは、文字コードによる初期化失敗を避けるため、2 GiB 未満の単一ファイルをメモリに読み込みます。外部重みを使う場合はディレクトリを含めて ASCII パスを使用してください。
 GPU、系列・辞書・疎テンソル、学習・モデル編集は対象外です。推論は同期実行で、セッション間でも直列です。

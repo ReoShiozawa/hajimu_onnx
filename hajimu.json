@@ -1,14 +1,16 @@
 {
   "schema_version": 2,
   "name": "hajimu_onnx",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "ONNXモデルの推論",
   "author": "Reo Shiozawa",
   "license": "MIT",
   "language": "C++17",
   "entry": "hajimu_onnx.hjp",
   "platforms": [
-    "macos"
+    "macos",
+    "linux",
+    "windows"
   ],
   "dependencies": {},
   "build": "make"

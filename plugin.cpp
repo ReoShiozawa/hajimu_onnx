@@ -1,11 +1,52 @@
 #include "common.hpp"
+#ifdef _WIN32
+#define ORT_API_MANUAL_INIT
+#if defined(__MINGW32__) && !defined(_stdcall)
+#define _stdcall __stdcall
+#endif
+#endif
 #include <onnxruntime_cxx_api.h>
+#include <filesystem>
+#include <fstream>
+#include <algorithm>
 #include <mutex>
 #include <set>
 #include <limits>
 #include <type_traits>
 
 namespace {
+#ifdef _WIN32
+// 初回 API 呼び出し時に .hjp 自身を基準にロードする。DllMain では実行しない。
+const OrtApiBase* runtimeBase() {
+    static const OrtApiBase* base=[] {
+        static const wchar_t anchor[]=L"hajimu_onnx";
+        HMODULE module=nullptr;
+        check(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                 GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                 anchor,&module)!=0,"プラグインの場所を取得できません");
+        wstring path(32768,L'\0');
+        DWORD n=GetModuleFileNameW(module,path.data(),DWORD(path.size()));
+        check(n && n<path.size(),"プラグインのパスが不正です");
+        path.resize(n);
+        auto dll=filesystem::path(path).parent_path() /
+                 L".deps/onnxruntime-win-x64-1.23.2/lib/onnxruntime.dll";
+        HMODULE lib=LoadLibraryExW(dll.make_preferred().c_str(),nullptr,
+                                   LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if(!lib) throw runtime_error("onnxruntime.dll 読込失敗: "+to_string(GetLastError()));
+        auto getBase=reinterpret_cast<decltype(&OrtGetApiBase)>(GetProcAddress(lib,"OrtGetApiBase"));
+        auto b=getBase ? getBase() : nullptr;
+        auto api=b ? b->GetApi(ORT_API_VERSION) : nullptr;
+        if(!api) {
+            FreeLibrary(lib);
+            throw runtime_error("ONNX Runtime API 互換性エラー");
+        }
+        // Ort::Env などの終了処理が完了するまで DLL をプロセスに保持する。
+        Ort::InitApi(api);
+        return b;
+    }();
+    return base;
+}
+#endif
 using Type = ONNXTensorElementDataType;
 using Shape = vector<int64_t>;
 constexpr double exact = 9007199254740991.;
@@ -46,11 +87,20 @@ struct Registry {
     Handles<unique_ptr<Model>> models;
 };
 Registry& registry() {
+#ifdef _WIN32
+    runtimeBase();
+#endif
     static Registry r;
     return r;
 }
 
-Value version(int,Args) {return textValue(Ort::GetVersionString());}
+Value version(int,Args) {
+#ifdef _WIN32
+    return textValue(runtimeBase()->GetVersionString());
+#else
+    return textValue(Ort::GetVersionString());
+#endif
+}
 template<bool memory> Value loadModel(int,Args a) {
     auto& r=registry();
     Ort::SessionOptions options;
@@ -63,7 +113,22 @@ template<bool memory> Value loadModel(int,Args a) {
             for (int i=0;i<size;++i) bytes[i]=integer(at(a[0],i),0,255);
             return Ort::Session(r.env,bytes.data(),bytes.size(),options);
         } else {
-            return Ort::Session(r.env,str(a[0]).c_str(),options);
+            auto path=filesystem::u8path(str(a[0]));
+#ifdef _WIN32
+            // ORT が初期化中にパスを ANSI に戻す環境でも日本語名の単一ファイルを扱う。
+            const auto& wide=path.native();
+            if (any_of(wide.begin(),wide.end(),[](wchar_t c){return c>127;})) {
+                check(filesystem::is_regular_file(path),"通常ファイルを指定してください");
+                ifstream file(path,ios::binary|ios::ate);
+                const streamoff size=file.tellg();
+                check(size>0 && size<=2147483647,"モデルが空、読み込み不可、または2GiB以上です");
+                vector<uint8_t> bytes(static_cast<size_t>(size));
+                file.seekg(0);
+                check(bool(file.read(reinterpret_cast<char*>(bytes.data()),size)),"モデルを読み込めません");
+                return Ort::Session(r.env,bytes.data(),bytes.size(),options);
+            }
+#endif
+            return Ort::Session(r.env,path.c_str(),options);
         }
     }();
     auto model=make_unique<Model>(std::move(session));
