@@ -10,6 +10,8 @@
 #include <fstream>
 #include <algorithm>
 #include <mutex>
+#include <optional>
+#include <numeric>
 #include <set>
 #include <limits>
 #include <type_traits>
@@ -59,9 +61,54 @@ struct Port {
     vector<string> symbols;
 };
 
+struct CpuOptions {
+    int intraThreads=1;
+    optional<string> optimization;
+    optional<bool> cpuArena,memoryPattern;
+
+    void read(const Value& settings) {
+        set<string> seen;
+        for (int i=0;i<len(settings);++i) {
+            auto& item=at(settings,i);
+            check(len(item)==2,"設定は [名前,値] です");
+            auto key=str(at(item,0));
+            check(seen.insert(key).second,"設定名の重複: "+key);
+            auto& value=at(item,1);
+            if (key=="intra_threads") intraThreads=integer(value,1,64);
+            else if (key=="optimization") optimization=str(value);
+            else if (key=="cpu_arena" || key=="memory_pattern") {
+                check(value.type==VALUE_BOOL,key+": 真偽値が必要です");
+                (key=="cpu_arena" ? cpuArena : memoryPattern)=value.boolean;
+            } else throw runtime_error("不明な設定名: "+key);
+        }
+    }
+
+    void apply(Ort::SessionOptions& options) const {
+        // 未指定の最適化・メモリ設定は従来どおりランタイムに任せる。
+        options.SetIntraOpNumThreads(intraThreads);
+        if (optimization) {
+            static const map<string,GraphOptimizationLevel> levels={
+                {"disable",ORT_DISABLE_ALL},{"basic",ORT_ENABLE_BASIC},
+                {"extended",ORT_ENABLE_EXTENDED},{"all",ORT_ENABLE_ALL}};
+            auto level=levels.find(*optimization);
+            check(level!=levels.end(),"最適化の指定が不正です");
+            options.SetGraphOptimizationLevel(level->second);
+        }
+        if (cpuArena) {
+            if (*cpuArena) options.EnableCpuMemArena();
+            else options.DisableCpuMemArena();
+        }
+        if (memoryPattern) {
+            if (*memoryPattern) options.EnableMemPattern();
+            else options.DisableMemPattern();
+        }
+    }
+};
+
 struct Model {
     Ort::Session session;
     vector<Port> inputs, outputs;
+    CpuOptions settings;
 
     vector<Port> ports(bool input) {
         Ort::AllocatorWithDefaultOptions alloc;
@@ -78,7 +125,8 @@ struct Model {
         }
         return result;
     }
-    explicit Model(Ort::Session s):session(std::move(s)),inputs(ports(true)),outputs(ports(false)){}
+    Model(Ort::Session s,CpuOptions config):session(std::move(s)),inputs(ports(true)),outputs(ports(false)),
+                                           settings(std::move(config)){}
 };
 
 struct Registry {
@@ -101,10 +149,12 @@ Value version(int,Args) {
     return textValue(Ort::GetVersionString());
 #endif
 }
-template<bool memory> Value loadModel(int,Args a) {
+template<bool memory> Value loadModel(int argc,Args a) {
+    CpuOptions settings;
+    if (argc==2) settings.read(a[1]);
     auto& r=registry();
     Ort::SessionOptions options;
-    options.SetIntraOpNumThreads(1);
+    settings.apply(options);
     auto session=[&]() -> Ort::Session {
         if constexpr (memory) {
             int size=len(a[0]);
@@ -131,7 +181,7 @@ template<bool memory> Value loadModel(int,Args a) {
             return Ort::Session(r.env,path.c_str(),options);
         }
     }();
-    auto model=make_unique<Model>(std::move(session));
+    auto model=make_unique<Model>(std::move(session),std::move(settings));
     lock_guard<mutex> guard(r.lock);
     return r.models.add(std::move(model));
 }
@@ -170,6 +220,55 @@ Value row(initializer_list<Value> values) {
     for (auto x:values) hajimu_array_push(&v,x);
     return v;
 }
+Value sessionOptions(int,Args a) {
+    auto& r=registry();
+    lock_guard<mutex> guard(r.lock);
+    const auto& s=r.models.get(a[0])->settings;
+    auto out=hajimu_array();
+    auto add=[&](const char* key,Value value){
+        hajimu_array_push(&out,row({textValue(key),value}));
+    };
+    add("intra_threads",hajimu_number(s.intraThreads));
+    if (s.optimization) add("optimization",textValue(*s.optimization));
+    if (s.cpuArena) add("cpu_arena",hajimu_bool(*s.cpuArena));
+    if (s.memoryPattern) add("memory_pattern",hajimu_bool(*s.memoryPattern));
+    return out;
+}
+
+template<bool custom> Value modelMetadata(int,Args a) {
+    auto& r=registry();
+    lock_guard<mutex> guard(r.lock);
+    auto info=r.models.get(a[0])->session.GetModelMetadata();
+    Ort::AllocatorWithDefaultOptions alloc;
+    vector<pair<string,string>> fields;
+    if constexpr (custom) {
+        // ORT の列挙順に依存せず、キー順で返す。
+        for (auto& key:info.GetCustomMetadataMapKeysAllocated(alloc)) {
+            check(bool(key),"メタデータ名を取得できません");
+            auto value=info.LookupCustomMetadataMapAllocated(key.get(),alloc);
+            check(bool(value),"メタデータ値を取得できません");
+            fields.emplace_back(key.get(),value.get());
+        }
+        sort(fields.begin(),fields.end());
+    } else {
+        auto add=[&](const char* name,Ort::AllocatedStringPtr value){
+            fields.emplace_back(name,value ? value.get() : "");
+        };
+        add("producer_name",info.GetProducerNameAllocated(alloc));
+        add("graph_name",info.GetGraphNameAllocated(alloc));
+        add("domain",info.GetDomainAllocated(alloc));
+        // int64 のモデル版を倍精度数に丸めない。
+        fields.emplace_back("version",to_string(info.GetVersion()));
+        add("description",info.GetDescriptionAllocated(alloc));
+        add("graph_description",info.GetGraphDescriptionAllocated(alloc));
+    }
+    for (auto& f:fields)
+        check(f.first.size()<INT32_MAX && f.second.size()<INT32_MAX,"メタデータが長すぎます");
+    auto out=hajimu_array();
+    for (auto& f:fields) hajimu_array_push(&out,row({textValue(f.first),textValue(f.second)}));
+    return out;
+}
+
 Value dimensions(const Shape& shape) {
     auto v=hajimu_array();
     for (auto d:shape) hajimu_array_push(&v,hajimu_number(d));
@@ -227,6 +326,12 @@ Value vectorItem(const Value& data,size_t i) {
     }
 }
 
+void bindAxis(const Port& p,size_t axis,int size,map<string,int>& bindings) {
+    check(p.shape[axis]<0 || p.shape[axis]==size,p.name+": 形状の不一致");
+    auto& key=p.symbols.at(axis);
+    if (!key.empty()) check(bindings.emplace(key,size).first->second==size,key+": 動的次元の不一致");
+}
+
 Ort::Value tensor(const Port& p,const Value& item,map<string,int>& bindings) {
     auto& dims=at(item,1);
     auto& data=at(item,2);
@@ -236,9 +341,7 @@ Ort::Value tensor(const Port& p,const Value& item,map<string,int>& bindings) {
     bool empty=false;
     for (int i=0;i<len(dims);++i) {
         int d=integer(at(dims,i));
-        check(p.shape[i]<0 || p.shape[i]==d,p.name+": 形状の不一致");
-        auto& key=p.symbols.at(i);
-        if (!key.empty()) check(bindings.emplace(key,d).first->second==d,key+": 動的次元の不一致");
+        bindAxis(p,i,d,bindings);
         // 空バッチでも残りの次元の積を制限する。
         if (!d) empty=true;
         else {
@@ -273,6 +376,15 @@ Ort::Value tensor(const Port& p,const Value& item,map<string,int>& bindings) {
     return value;
 }
 
+template<class T> double numericOutput(T value) {
+    double x;
+    if constexpr (is_arithmetic_v<T>) x=static_cast<double>(value);
+    else x=value.ToFloat();
+    if constexpr (is_integral_v<T>) check(abs(x)<=exact,"出力整数を正確に表現できません");
+    check(isfinite(x),"非有限の出力です");
+    return x;
+}
+
 // 全出力の検査後にはじむ側の配列を確保する。
 template<bool emit> Value unpack(const Ort::Value& value) {
     auto info=value.GetTensorTypeAndShapeInfo();
@@ -294,11 +406,7 @@ template<bool emit> Value unpack(const Ort::Value& value) {
                 if constexpr (is_same_v<T,bool>) {
                     if constexpr (emit) hajimu_array_push(&data,hajimu_bool(ptr[i]));
                 } else {
-                    double x;
-                    if constexpr (is_arithmetic_v<T>) x=static_cast<double>(ptr[i]);
-                    else x=ptr[i].ToFloat();
-                    if constexpr (is_integral_v<T>) check(abs(x)<=exact,"出力整数を正確に表現できません");
-                    check(isfinite(x),"非有限の出力です");
+                    double x=numericOutput(ptr[i]);
                     if constexpr (emit) hajimu_array_push(&data,hajimu_number(x));
                 }
             }
@@ -351,14 +459,33 @@ template<bool validateOnly> Value run(int argc,Args a) {
     }
     return result;
 }
+
+#include "batch.hpp"
+#include "scores.hpp"
 }
 PLUGIN("hajimu_onnx",
     API("ランタイム版","runtime_version",version,0),
     API("モデル読込","load_model",loadModel<false>,1),
     API("バイト読込","load_bytes",loadModel<true>,1),
+    API("指定モデル読込","load_model_with",loadModel<false>,2),
+    API("指定バイト読込","load_bytes_with",loadModel<true>,2),
+    API("セッション設定","session_options",sessionOptions,1),
+    API("モデル情報","model_metadata",modelMetadata<false>,1),
+    API("追加情報","custom_metadata",modelMetadata<true>,1),
     API("入力情報","inputs",metadata<true>,1),
     API("出力情報","outputs",metadata<false>,1),
     API("入力検証","validate_inputs",run<true>,2),
     API("推論","run",run<false>,2),
     API("指定推論","run_selected",run<false>,3),
+    API("一括推論","run_batch",batch<Feed::Named>,4),
+    API("行列推論","run_matrix",batch<Feed::Matrix>,4),
+    API("表推論","run_table",batch<Feed::Table>,5),
+    API("行別ソフトマックス","softmax_rows",softmaxRows,1),
+    API("上位クラス","top_k",topK,2),
+    API("得点列整列","align_scores",alignScores,3),
+    API("得点合成","blend_scores",blendScores,2),
+    API("シグモイド変換","sigmoid_scores",sigmoidScores,1),
+    API("クラス判定","class_labels",decide<Decision::Single>,3),
+    API("二値判定","binary_labels",decide<Decision::Binary>,3),
+    API("複数ラベル判定","threshold_labels",decide<Decision::Multiple>,3),
     API("解放","close",release,1))
