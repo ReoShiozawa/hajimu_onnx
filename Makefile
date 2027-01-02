@@ -33,3 +33,4 @@ $(TARGET): plugin.cpp $(wildcard *.hpp *.h $(SDK)/include/*.h) Makefile $(LIB)
 	$(CXX) $(CXXFLAGS) -I. -isystem $(SDK)/include -fPIC -shared plugin.cpp $(ORT_LINK) $(LDLIBS) -o $@
 test: all
 	python3 tests/regression.py "$(HAJIMU)"
+	python3 tests/blend_range.py "$(HAJIMU)"
